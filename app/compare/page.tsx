@@ -86,6 +86,7 @@ export default function ComparePage() {
 
   const [exportProjects, setExportProjects] = useState<Set<string>>(new Set())
   const [exportingMulti, setExportingMulti] = useState(false)
+  const [exportingHistory, setExportingHistory] = useState(false)
   const [sortByDdp, setSortByDdp] = useState(false)
   const [excludedSuppliers, setExcludedSuppliers] = useState<Set<string>>(new Set())
   const [sortItemsBySaving, setSortItemsBySaving] = useState<'none' | 'desc' | 'asc'>('none')
@@ -653,6 +654,63 @@ export default function ComparePage() {
     }
   }
 
+  // po_items can run well past PostgREST's default 1000-row cap on an
+  // unranged select (2800+ rows here) — paging through with .range() avoids
+  // silently dropping rows, same fix as Invoice Summary's po_items fetch.
+  async function fetchAllPoItemsRaw(): Promise<POItemDB[]> {
+    const pageSize = 1000
+    const all: POItemDB[] = []
+    for (let from = 0; ; from += pageSize) {
+      const { data, error } = await supabase.from('po_items').select('*').range(from, from + pageSize - 1)
+      if (error || !data) break
+      all.push(...(data as POItemDB[]))
+      if (data.length < pageSize) break
+    }
+    return all
+  }
+
+  // Full upload history (every row ever saved, not just the latest per item
+  // like the main Cost Compare table) — one sheet per Project+Currency so
+  // USD and CNY never mix in the same table, with Supplier as a column.
+  // ทุนไทย (always THB) isn't a foreign-currency quote, so it's left out.
+  async function exportPriceHistory() {
+    setExportingHistory(true)
+    try {
+      const all = await fetchAllPoItemsRaw()
+      const relevant = all.filter(r => (r.currency === 'USD' || r.currency === 'CNY') && !excludedSuppliers.has(r.supplier))
+
+      const groups = new Map<string, POItemDB[]>()
+      for (const r of relevant) {
+        const key = `${r.project}|${r.currency}`
+        if (!groups.has(key)) groups.set(key, [])
+        groups.get(key)!.push(r)
+      }
+      const sortedKeys = [...groups.keys()].sort((a, b) => a.localeCompare(b))
+
+      const wb = XLSX.utils.book_new()
+      const usedNames = new Set<string>()
+      for (const key of sortedKeys) {
+        const [project, currency] = key.split('|')
+        const rows = [...groups.get(key)!].sort((a, b) =>
+          a.supplier.localeCompare(b.supplier) || a.item_code.localeCompare(b.item_code) || a.uploaded_at.localeCompare(b.uploaded_at)
+        )
+        const aoa: (string | number)[][] = [
+          ['Supplier', 'Item Code', 'Description', `FOB Price (${currency})`, 'Document No', 'Document Date', 'File Name', 'Uploaded At'],
+          ...rows.map(r => [
+            r.supplier, r.item_code, r.description || '', roundUp2(r.fob_price),
+            r.document_no || '', r.document_date || '', r.file_name || '', r.uploaded_at,
+          ]),
+        ]
+        const ws = XLSX.utils.aoa_to_sheet(aoa)
+        ws['!cols'] = [{ wch: 14 }, { wch: 22 }, { wch: 45 }, { wch: 14 }, { wch: 16 }, { wch: 14 }, { wch: 30 }, { wch: 20 }]
+        XLSX.utils.book_append_sheet(wb, ws, toSafeSheetName(`${project} ${currency}`, usedNames))
+      }
+      XLSX.writeFile(wb, `PriceHistory_${new Date().toISOString().slice(0, 10)}.xlsx`)
+    } finally {
+      setExportingHistory(false)
+    }
+  }
+
   function fmtDate(iso: string) {
     return new Date(iso).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
   }
@@ -944,6 +1002,13 @@ export default function ComparePage() {
                     {exportingMulti ? 'กำลัง Export...' : `↓ Export ${exportProjects.size} Project ที่เลือก`}
                   </button>
                 )}
+                <button
+                  onClick={exportPriceHistory}
+                  disabled={exportingHistory}
+                  title="Export ประวัติราคาทุกครั้งที่อัปโหลด (ไม่ใช่แค่ราคาล่าสุด) — 1 sheet ต่อ Project+สกุลเงิน แยก USD/CNY ไม่ปนกัน ทุก Project"
+                  className="mt-3 flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 text-white text-sm rounded-lg hover:bg-indigo-700 disabled:opacity-50 transition-colors">
+                  {exportingHistory ? 'กำลัง Export...' : '↓ Export ประวัติราคา (USD/CNY)'}
+                </button>
                 {allSuppliers.length > 0 && (
                   <div className="mt-4 pt-3 border-t border-gray-100">
                     <p className="text-xs font-semibold text-gray-500 mb-2">
