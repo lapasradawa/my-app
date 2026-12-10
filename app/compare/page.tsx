@@ -687,25 +687,41 @@ export default function ComparePage() {
       }
       const sortedKeys = [...groups.keys()].sort((a, b) => a.localeCompare(b))
 
-      const wb = XLSX.utils.book_new()
+      const workbook = new ExcelJSWorkbook()
       const usedNames = new Set<string>()
+      const SHADE = 'FFEDEDED'
       for (const key of sortedKeys) {
         const [project, currency] = key.split('|')
+        // Grouped by item_code first (then supplier, then upload time) so every
+        // quote for the same item — across suppliers and over time — sits
+        // together, making a price change easy to spot by eye.
         const rows = [...groups.get(key)!].sort((a, b) =>
-          a.supplier.localeCompare(b.supplier) || a.item_code.localeCompare(b.item_code) || a.uploaded_at.localeCompare(b.uploaded_at)
+          a.item_code.localeCompare(b.item_code) || a.supplier.localeCompare(b.supplier) || a.uploaded_at.localeCompare(b.uploaded_at)
         )
-        const aoa: (string | number)[][] = [
-          ['Supplier', 'Item Code', 'Description', `FOB Price (${currency})`, 'Document No', 'Document Date', 'File Name', 'Uploaded At'],
-          ...rows.map(r => [
-            r.supplier, r.item_code, r.description || '', roundUp2(r.fob_price),
+        const ws = workbook.addWorksheet(toSafeSheetName(`${project} ${currency}`, usedNames))
+        const headers = ['Item Code', 'Description', 'Supplier', `FOB Price (${currency})`, 'Document No', 'Document Date', 'File Name', 'Uploaded At']
+        const headerRow = ws.addRow(headers)
+        headerRow.font = { bold: true }
+        headerRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9D9D9' } }
+        ws.columns = [{ width: 22 }, { width: 45 }, { width: 14 }, { width: 16 }, { width: 16 }, { width: 14 }, { width: 30 }, { width: 20 }]
+
+        // Alternates gray/white each time item_code changes (not every row),
+        // so each item's whole price-history block reads as one shaded band.
+        let shaded = false
+        let lastCode: string | null = null
+        for (const r of rows) {
+          if (r.item_code !== lastCode) { shaded = !shaded; lastCode = r.item_code }
+          const exRow = ws.addRow([
+            r.item_code, r.description || '', r.supplier, roundUp2(r.fob_price),
             r.document_no || '', r.document_date || '', r.file_name || '', r.uploaded_at,
-          ]),
-        ]
-        const ws = XLSX.utils.aoa_to_sheet(aoa)
-        ws['!cols'] = [{ wch: 14 }, { wch: 22 }, { wch: 45 }, { wch: 14 }, { wch: 16 }, { wch: 14 }, { wch: 30 }, { wch: 20 }]
-        XLSX.utils.book_append_sheet(wb, ws, toSafeSheetName(`${project} ${currency}`, usedNames))
+          ])
+          if (shaded) exRow.eachCell({ includeEmpty: true }, cell => {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: SHADE } }
+          })
+        }
       }
-      XLSX.writeFile(wb, `PriceHistory_${new Date().toISOString().slice(0, 10)}.xlsx`)
+      const buffer = await workbook.xlsx.writeBuffer()
+      downloadWorkbookBuffer(buffer, `PriceHistory_${new Date().toISOString().slice(0, 10)}.xlsx`)
     } finally {
       setExportingHistory(false)
     }
