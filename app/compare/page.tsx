@@ -686,39 +686,100 @@ export default function ComparePage() {
         groups.get(key)!.push(r)
       }
       const sortedKeys = [...groups.keys()].sort((a, b) => a.localeCompare(b))
+      const ROW_SHADE = 'FFF2F2F2'
 
       const workbook = new ExcelJSWorkbook()
       const usedNames = new Set<string>()
-      const SHADE = 'FFEDEDED'
       for (const key of sortedKeys) {
         const [project, currency] = key.split('|')
-        // Grouped by item_code first (then supplier, then upload time) so every
-        // quote for the same item — across suppliers and over time — sits
-        // together, making a price change easy to spot by eye.
-        const rows = [...groups.get(key)!].sort((a, b) =>
-          a.item_code.localeCompare(b.item_code) || a.supplier.localeCompare(b.supplier) || a.uploaded_at.localeCompare(b.uploaded_at)
-        )
-        const ws = workbook.addWorksheet(toSafeSheetName(`${project} ${currency}`, usedNames))
-        const headers = ['Item Code', 'Description', 'Supplier', `FOB Price (${currency})`, 'Document No', 'Document Date', 'File Name', 'Uploaded At']
-        const headerRow = ws.addRow(headers)
-        headerRow.font = { bold: true }
-        headerRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9D9D9' } }
-        ws.columns = [{ width: 22 }, { width: 45 }, { width: 14 }, { width: 16 }, { width: 16 }, { width: 14 }, { width: 30 }, { width: 20 }]
+        const sheetRows = groups.get(key)!
 
-        // Alternates gray/white each time item_code changes (not every row),
-        // so each item's whole price-history block reads as one shaded band.
-        let shaded = false
-        let lastCode: string | null = null
-        for (const r of rows) {
-          if (r.item_code !== lastCode) { shaded = !shaded; lastCode = r.item_code }
-          const exRow = ws.addRow([
-            r.item_code, r.description || '', r.supplier, roundUp2(r.fob_price),
-            r.document_no || '', r.document_date || '', r.file_name || '', r.uploaded_at,
-          ])
-          if (shaded) exRow.eachCell({ includeEmpty: true }, cell => {
-            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: SHADE } }
-          })
+        // One row per item: item_code -> supplier -> its quotes, oldest first.
+        const matrix = new Map<string, Map<string, POItemDB[]>>()
+        const descByItem = new Map<string, string>()
+        const descDateByItem = new Map<string, string>()
+        for (const r of sheetRows) {
+          if (!matrix.has(r.item_code)) matrix.set(r.item_code, new Map())
+          const supMap = matrix.get(r.item_code)!
+          if (!supMap.has(r.supplier)) supMap.set(r.supplier, [])
+          supMap.get(r.supplier)!.push(r)
+          if (r.description) {
+            const prevDate = descDateByItem.get(r.item_code)
+            if (!prevDate || r.uploaded_at > prevDate) {
+              descByItem.set(r.item_code, r.description)
+              descDateByItem.set(r.item_code, r.uploaded_at)
+            }
+          }
         }
+        for (const supMap of matrix.values()) {
+          for (const list of supMap.values()) list.sort((a, b) => a.uploaded_at.localeCompare(b.uploaded_at))
+        }
+
+        const supplierList = [...new Set(sheetRows.map(r => r.supplier))].sort()
+        // Each supplier gets as many price columns as its item with the most
+        // quotes in this sheet — so the column layout is one fixed grid, and
+        // an item with fewer quotes from that supplier just leaves cells blank.
+        const colsPerSupplier = new Map<string, number>()
+        for (const sup of supplierList) {
+          let max = 1
+          for (const supMap of matrix.values()) max = Math.max(max, supMap.get(sup)?.length ?? 0)
+          colsPerSupplier.set(sup, max)
+        }
+        const itemList = [...matrix.keys()].sort((a, b) => a.localeCompare(b))
+
+        const ws = workbook.addWorksheet(toSafeSheetName(`${project} ${currency}`, usedNames))
+        const headerRow1: (string | number)[] = ['Item Code', 'Description']
+        const headerRow2: (string | number)[] = ['', '']
+        supplierList.forEach(sup => {
+          const n = colsPerSupplier.get(sup)!
+          for (let i = 0; i < n; i++) { headerRow1.push(i === 0 ? sup : ''); headerRow2.push(i + 1) }
+        })
+        const r1 = ws.addRow(headerRow1)
+        const r2 = ws.addRow(headerRow2)
+        r1.font = { bold: true }
+        r2.font = { bold: true, italic: true }
+        ws.mergeCells(1, 1, 2, 1)
+        ws.mergeCells(1, 2, 2, 2)
+        r1.getCell(1).alignment = { vertical: 'middle' }
+        r1.getCell(2).alignment = { vertical: 'middle' }
+
+        let col = 3
+        supplierList.forEach(sup => {
+          const n = colsPerSupplier.get(sup)!
+          if (n > 1) ws.mergeCells(1, col, 1, col + n - 1)
+          for (let c = col; c < col + n; c++) {
+            const bg = { type: 'pattern' as const, pattern: 'solid' as const, fgColor: { argb: 'FF' + supBg(sup, supplierList) } }
+            const fg = { argb: 'FF' + supFg(sup) }
+            const c1 = r1.getCell(c); c1.fill = bg; c1.font = { bold: true, color: fg }; c1.alignment = { horizontal: 'center' }
+            const c2 = r2.getCell(c); c2.fill = bg; c2.font = { bold: true, italic: true, color: fg }; c2.alignment = { horizontal: 'center' }
+          }
+          col += n
+        })
+
+        ws.getColumn(1).width = 22
+        ws.getColumn(2).width = 45
+        const totalPriceCols = [...colsPerSupplier.values()].reduce((a, b) => a + b, 0)
+        for (let c = 3; c <= 2 + totalPriceCols; c++) ws.getColumn(c).width = 11
+
+        // Oldest-to-newest price per supplier, left to right; row shading
+        // alternates per item (every other item's whole row, across every
+        // supplier's columns) purely to make a wide sheet easier to scan.
+        itemList.forEach((code, idx) => {
+          const supMap = matrix.get(code)!
+          const rowData: (string | number)[] = [code, descByItem.get(code) || '']
+          supplierList.forEach(sup => {
+            const n = colsPerSupplier.get(sup)!
+            // Once a supplier has quoted an item, every later column for it is
+            // filled with its last known price instead of left blank — a run
+            // of repeated values reads as "price unchanged", not "no data".
+            const quotes = supMap.get(sup) ?? []
+            for (let i = 0; i < n; i++) rowData.push(quotes[i] ? roundUp2(quotes[i].fob_price) : (quotes.length > 0 ? roundUp2(quotes[quotes.length - 1].fob_price) : ''))
+          })
+          const exRow = ws.addRow(rowData)
+          if (idx % 2 === 1) exRow.eachCell({ includeEmpty: true }, cell => {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: ROW_SHADE } }
+          })
+        })
       }
       const buffer = await workbook.xlsx.writeBuffer()
       downloadWorkbookBuffer(buffer, `PriceHistory_${new Date().toISOString().slice(0, 10)}.xlsx`)
