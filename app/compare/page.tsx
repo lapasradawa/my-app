@@ -25,6 +25,13 @@ interface POItemDB {
   uploaded_at: string
 }
 
+// po_items row used by the Price History export, after optional currency
+// conversion — wasConverted flags a cell whose price was computed via the
+// user's exchange rate rather than quoted directly in that currency.
+interface HistoryRow extends POItemDB {
+  wasConverted: boolean
+}
+
 interface Settings {
   cny_rate: number
   usd_rate: number
@@ -87,6 +94,8 @@ export default function ComparePage() {
   const [exportProjects, setExportProjects] = useState<Set<string>>(new Set())
   const [exportingMulti, setExportingMulti] = useState(false)
   const [exportingHistory, setExportingHistory] = useState(false)
+  const [historyCurrency, setHistoryCurrency] = useState<'separate' | 'USD' | 'CNY'>('separate')
+  const [historyRate, setHistoryRate] = useState('')
   const [sortByDdp, setSortByDdp] = useState(false)
   const [excludedSuppliers, setExcludedSuppliers] = useState<Set<string>>(new Set())
   const [sortItemsBySaving, setSortItemsBySaving] = useState<'none' | 'desc' | 'asc'>('none')
@@ -674,12 +683,31 @@ export default function ComparePage() {
   // USD and CNY never mix in the same table, with Supplier as a column.
   // ทุนไทย (always THB) isn't a foreign-currency quote, so it's left out.
   async function exportPriceHistory() {
+    let rate: number | null = null
+    if (historyCurrency !== 'separate') {
+      rate = parseFloat(historyRate)
+      if (!rate || rate <= 0) {
+        alert('กรุณาใส่ Exchange Rate (ตัวเลขมากกว่า 0) ก่อน Export เป็นสกุลเงินเดียว')
+        return
+      }
+    }
     setExportingHistory(true)
     try {
       const all = await fetchAllPoItemsRaw()
-      const relevant = all.filter(r => (r.currency === 'USD' || r.currency === 'CNY') && !excludedSuppliers.has(r.supplier))
+      // When converting to a single currency, 1 USD = `rate` CNY — a USD row
+      // gets ×rate to become CNY, a CNY row gets ÷rate to become USD. Rows
+      // already in the target currency pass through unchanged. wasConverted
+      // marks which cells are a conversion (shown in italics) vs the
+      // supplier's own quoted currency.
+      const relevant: HistoryRow[] = all
+        .filter(r => (r.currency === 'USD' || r.currency === 'CNY') && !excludedSuppliers.has(r.supplier))
+        .map(r => {
+          if (historyCurrency === 'separate' || r.currency === historyCurrency) return { ...r, wasConverted: false }
+          const converted = historyCurrency === 'CNY' ? r.fob_price * rate! : r.fob_price / rate!
+          return { ...r, fob_price: converted, currency: historyCurrency, wasConverted: true }
+        })
 
-      const groups = new Map<string, POItemDB[]>()
+      const groups = new Map<string, HistoryRow[]>()
       for (const r of relevant) {
         const key = `${r.project}|${r.currency}`
         if (!groups.has(key)) groups.set(key, [])
@@ -687,6 +715,7 @@ export default function ComparePage() {
       }
       const sortedKeys = [...groups.keys()].sort((a, b) => a.localeCompare(b))
       const ROW_SHADE = 'FFF2F2F2'
+      const CONVERTED_FG = { argb: 'FF8A6D3B' }
 
       const workbook = new ExcelJSWorkbook()
       const usedNames = new Set<string>()
@@ -695,7 +724,7 @@ export default function ComparePage() {
         const sheetRows = groups.get(key)!
 
         // One row per item: item_code -> supplier -> its quotes, oldest first.
-        const matrix = new Map<string, Map<string, POItemDB[]>>()
+        const matrix = new Map<string, Map<string, HistoryRow[]>>()
         const descByItem = new Map<string, string>()
         const descDateByItem = new Map<string, string>()
         for (const r of sheetRows) {
@@ -726,8 +755,23 @@ export default function ComparePage() {
           colsPerSupplier.set(sup, max)
         }
         const itemList = [...matrix.keys()].sort((a, b) => a.localeCompare(b))
+        const totalPriceCols = [...colsPerSupplier.values()].reduce((a, b) => a + b, 0)
 
         const ws = workbook.addWorksheet(toSafeSheetName(`${project} ${currency}`, usedNames))
+
+        // When converting currencies, a legend row flags what the italic
+        // brown cells below mean, so the sheet is self-explanatory without
+        // needing this export's settings to be remembered later.
+        const headerOffset = historyCurrency !== 'separate' ? 1 : 0
+        if (headerOffset) {
+          const otherCcy = historyCurrency === 'CNY' ? 'USD' : 'CNY'
+          const legendRow = ws.addRow([
+            `แปลงทุกราคาเป็น ${historyCurrency} — อัตราแลกเปลี่ยนที่ใช้: 1 USD = ${rate} CNY — ตัวเลขตัวเอียงสีน้ำตาล = แปลงมาจาก ${otherCcy} ไม่ใช่ราคาที่เสนอเป็น ${historyCurrency} โดยตรง`,
+          ])
+          ws.mergeCells(legendRow.number, 1, legendRow.number, 2 + totalPriceCols)
+          legendRow.font = { italic: true, color: CONVERTED_FG }
+        }
+
         const headerRow1: (string | number)[] = ['Item Code', 'Description']
         const headerRow2: (string | number)[] = ['', '']
         supplierList.forEach(sup => {
@@ -738,15 +782,15 @@ export default function ComparePage() {
         const r2 = ws.addRow(headerRow2)
         r1.font = { bold: true }
         r2.font = { bold: true, italic: true }
-        ws.mergeCells(1, 1, 2, 1)
-        ws.mergeCells(1, 2, 2, 2)
+        ws.mergeCells(1 + headerOffset, 1, 2 + headerOffset, 1)
+        ws.mergeCells(1 + headerOffset, 2, 2 + headerOffset, 2)
         r1.getCell(1).alignment = { vertical: 'middle' }
         r1.getCell(2).alignment = { vertical: 'middle' }
 
         let col = 3
         supplierList.forEach(sup => {
           const n = colsPerSupplier.get(sup)!
-          if (n > 1) ws.mergeCells(1, col, 1, col + n - 1)
+          if (n > 1) ws.mergeCells(1 + headerOffset, col, 1 + headerOffset, col + n - 1)
           for (let c = col; c < col + n; c++) {
             const bg = { type: 'pattern' as const, pattern: 'solid' as const, fgColor: { argb: 'FF' + supBg(sup, supplierList) } }
             const fg = { argb: 'FF' + supFg(sup) }
@@ -758,7 +802,6 @@ export default function ComparePage() {
 
         ws.getColumn(1).width = 22
         ws.getColumn(2).width = 45
-        const totalPriceCols = [...colsPerSupplier.values()].reduce((a, b) => a + b, 0)
         for (let c = 3; c <= 2 + totalPriceCols; c++) ws.getColumn(c).width = 11
 
         // Oldest-to-newest price per supplier, left to right; row shading
@@ -767,18 +810,26 @@ export default function ComparePage() {
         itemList.forEach((code, idx) => {
           const supMap = matrix.get(code)!
           const rowData: (string | number)[] = [code, descByItem.get(code) || '']
+          const convertedCols: number[] = []
+          let colIdx = 2
           supplierList.forEach(sup => {
             const n = colsPerSupplier.get(sup)!
             // Once a supplier has quoted an item, every later column for it is
             // filled with its last known price instead of left blank — a run
             // of repeated values reads as "price unchanged", not "no data".
             const quotes = supMap.get(sup) ?? []
-            for (let i = 0; i < n; i++) rowData.push(quotes[i] ? roundUp2(quotes[i].fob_price) : (quotes.length > 0 ? roundUp2(quotes[quotes.length - 1].fob_price) : ''))
+            for (let i = 0; i < n; i++) {
+              colIdx++
+              const q = quotes[i] ?? quotes[quotes.length - 1]
+              rowData.push(q ? roundUp2(q.fob_price) : '')
+              if (q?.wasConverted) convertedCols.push(colIdx)
+            }
           })
           const exRow = ws.addRow(rowData)
           if (idx % 2 === 1) exRow.eachCell({ includeEmpty: true }, cell => {
             cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: ROW_SHADE } }
           })
+          convertedCols.forEach(c => { exRow.getCell(c).font = { italic: true, color: CONVERTED_FG } })
         })
       }
       const buffer = await workbook.xlsx.writeBuffer()
@@ -1079,13 +1130,32 @@ export default function ComparePage() {
                     {exportingMulti ? 'กำลัง Export...' : `↓ Export ${exportProjects.size} Project ที่เลือก`}
                   </button>
                 )}
-                <button
-                  onClick={exportPriceHistory}
-                  disabled={exportingHistory}
-                  title="Export ประวัติราคาทุกครั้งที่อัปโหลด (ไม่ใช่แค่ราคาล่าสุด) — 1 sheet ต่อ Project+สกุลเงิน แยก USD/CNY ไม่ปนกัน ทุก Project"
-                  className="mt-3 flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 text-white text-sm rounded-lg hover:bg-indigo-700 disabled:opacity-50 transition-colors">
-                  {exportingHistory ? 'กำลัง Export...' : '↓ Export ประวัติราคา (USD/CNY)'}
-                </button>
+                <div className="mt-3 flex items-center gap-2 flex-wrap">
+                  <select
+                    value={historyCurrency}
+                    onChange={e => setHistoryCurrency(e.target.value as 'separate' | 'USD' | 'CNY')}
+                    className="border border-gray-300 rounded-lg px-2 py-1.5 text-xs text-gray-600 outline-none focus:border-indigo-400">
+                    <option value="separate">แยกตามสกุลเดิม (USD/CNY)</option>
+                    <option value="USD">แปลงเป็น USD ทั้งหมด</option>
+                    <option value="CNY">แปลงเป็น CNY ทั้งหมด</option>
+                  </select>
+                  {historyCurrency !== 'separate' && (
+                    <label className="flex items-center gap-1.5 text-xs text-gray-600">
+                      1 USD =
+                      <input type="text" value={historyRate} onChange={e => setHistoryRate(e.target.value)}
+                        placeholder="เช่น 7.2"
+                        className="border border-gray-300 rounded px-2 py-1 w-16 outline-none focus:border-indigo-400" />
+                      CNY
+                    </label>
+                  )}
+                  <button
+                    onClick={exportPriceHistory}
+                    disabled={exportingHistory}
+                    title="Export ประวัติราคาทุกครั้งที่อัปโหลด (ไม่ใช่แค่ราคาล่าสุด) — 1 sheet ต่อ Project (+สกุลเงิน ถ้าไม่แปลง) ทุก Project"
+                    className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 text-white text-sm rounded-lg hover:bg-indigo-700 disabled:opacity-50 transition-colors">
+                    {exportingHistory ? 'กำลัง Export...' : '↓ Export ประวัติราคา'}
+                  </button>
+                </div>
                 {allSuppliers.length > 0 && (
                   <div className="mt-4 pt-3 border-t border-gray-100">
                     <p className="text-xs font-semibold text-gray-500 mb-2">
