@@ -77,6 +77,28 @@ function hasExtraDecimals(value: number): boolean {
   return Math.abs(Math.round(value * 100) - value * 100) > 1e-6
 }
 
+// po_items can run well past PostgREST's default 1000-row cap on a single
+// select (2800+ rows and growing) — any unranged select on it silently
+// drops rows past the cap, which is how a newly-uploaded project ("Vietnam")
+// went missing from the project list, and how the 7-11 project's Cost
+// Compare table was quietly missing items that hadn't been re-quoted
+// recently. Every po_items fetch must page through with .range() instead.
+// orderCol must be a column with distinct, stable values (e.g. "id") so
+// page boundaries never repeat or skip a row.
+async function fetchAllRows<T>(
+  pageFn: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: unknown }>
+): Promise<T[]> {
+  const pageSize = 1000
+  const all: T[] = []
+  for (let from = 0; ; from += pageSize) {
+    const { data, error } = await pageFn(from, from + pageSize - 1)
+    if (error || !data) break
+    all.push(...data)
+    if (data.length < pageSize) break
+  }
+  return all
+}
+
 export default function ComparePage() {
   const [settings, setSettings] = useState<Settings>({ cny_rate: 4.85, usd_rate: 33.00, ddp_multiplier: 1.11 })
   const [editSettings, setEditSettings] = useState(false)
@@ -156,25 +178,26 @@ export default function ComparePage() {
   }
 
   async function loadProjects() {
-    const { data } = await supabase.from('po_items').select('project, supplier')
-    if (data) {
-      const rows = data as { project: string; supplier: string }[]
-      setProjects([...new Set(rows.map(r => r.project))].sort())
-      setAllSuppliers([...new Set(rows.map(r => r.supplier))].sort())
-    }
+    const rows = await fetchAllRows<{ project: string; supplier: string }>((from, to) =>
+      supabase.from('po_items').select('project, supplier').order('id', { ascending: true }).range(from, to)
+    )
+    setProjects([...new Set(rows.map(r => r.project))].sort())
+    setAllSuppliers([...new Set(rows.map(r => r.supplier))].sort())
   }
 
   // Pure fetch+build, no state writes — shared by the single-project view and
   // the multi-project export (which needs each project's own supplier set).
   async function fetchProjectTable(project: string): Promise<{ suppliers: string[]; supplierDates: Record<string, string>; rows: TableRow[] }> {
-    const { data } = await supabase
-      .from('po_items').select('*').eq('project', project)
-      .order('uploaded_at', { ascending: false })
-    if (!data) return { suppliers: [], supplierDates: {}, rows: [] }
+    const data = await fetchAllRows<POItemDB>((from, to) =>
+      supabase.from('po_items').select('*').eq('project', project)
+        .order('uploaded_at', { ascending: false }).order('id', { ascending: true })
+        .range(from, to)
+    )
+    if (data.length === 0) return { suppliers: [], supplierDates: {}, rows: [] }
 
     const seen = new Set<string>()
     const latest: POItemDB[] = []
-    for (const item of data as POItemDB[]) {
+    for (const item of data) {
       const key = `${item.supplier}__${item.item_code}`
       if (!seen.has(key)) { seen.add(key); latest.push(item) }
     }
@@ -663,19 +686,10 @@ export default function ComparePage() {
     }
   }
 
-  // po_items can run well past PostgREST's default 1000-row cap on an
-  // unranged select (2800+ rows here) — paging through with .range() avoids
-  // silently dropping rows, same fix as Invoice Summary's po_items fetch.
   async function fetchAllPoItemsRaw(): Promise<POItemDB[]> {
-    const pageSize = 1000
-    const all: POItemDB[] = []
-    for (let from = 0; ; from += pageSize) {
-      const { data, error } = await supabase.from('po_items').select('*').range(from, from + pageSize - 1)
-      if (error || !data) break
-      all.push(...(data as POItemDB[]))
-      if (data.length < pageSize) break
-    }
-    return all
+    return fetchAllRows<POItemDB>((from, to) =>
+      supabase.from('po_items').select('*').order('id', { ascending: true }).range(from, to)
+    )
   }
 
   // Full upload history (every row ever saved, not just the latest per item
