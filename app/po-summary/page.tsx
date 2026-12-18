@@ -6,6 +6,7 @@ import * as XLSX from 'xlsx'
 import { supabase } from '@/lib/supabase'
 import NavBar from '@/components/NavBar'
 import { extractGroup } from '@/lib/po-group'
+import { fetchAllRows } from '@/lib/supabase-paginate'
 
 // ── Types ────────────────────────────────────────────────────────────────────
 interface POItemRow {
@@ -166,13 +167,16 @@ export default function POSummaryPage() {
 
   useEffect(() => {
     async function load() {
-      const [{ data: poItems }, { data: poUploads }, { data: settings }, { data: invs }] = await Promise.all([
-        supabase.from('po_items').select('project, supplier, item_code, description, fob_price, currency'),
+      const [poItems, { data: poUploads }, { data: settings }, { data: invs }] = await Promise.all([
+        fetchAllRows<POItem>((from, to) =>
+          supabase.from('po_items').select('project, supplier, item_code, description, fob_price, currency')
+            .order('id', { ascending: true }).range(from, to)
+        ),
         supabase.from('po_uploads').select('id, supplier, project, currency, total_amount, exchange_rate, po_rbs_ch_no, po_rbs_th_no, po_date, filename, created_at, rows, cost_saving, cost_saving_pct'),
         supabase.from('cost_settings').select('key, value'),
         supabase.from('invoices').select('supplier, vendor_code').not('vendor_code', 'is', null),
       ])
-      setItems((poItems ?? []) as POItem[])
+      setItems(poItems)
       setUploads((poUploads ?? []) as POUpload[])
       if (settings) {
         const m = Object.fromEntries((settings as { key: string; value: string }[]).map(r => [r.key, r.value]))

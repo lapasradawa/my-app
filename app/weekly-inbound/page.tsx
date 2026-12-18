@@ -7,6 +7,7 @@ import NavBar from '@/components/NavBar'
 import { supplierColor } from '@/lib/supplier-colors'
 import { HUB_COLORS, hubColor } from '@/lib/hub-colors'
 import type { ResultRow } from '@/lib/excel-parser'
+import { fetchAllRows } from '@/lib/supabase-paginate'
 
 const DEFAULT_HUB = 'มัยลาภ'
 const ALL_HUBS = Object.keys(HUB_COLORS) // fixed, known set — matches /calendar's hub filter
@@ -334,10 +335,12 @@ export default function WeeklyInboundPlanPage() {
 
   async function load() {
     setLoading(true)
-    const [{ data: invData }, { data: hubData }, { data: poItemsData }, { data: poUploadsData }] = await Promise.all([
+    const [{ data: invData }, { data: hubData }, poItemsData, { data: poUploadsData }] = await Promise.all([
       supabase.from('invoices').select('id, invoice_no, supplier, estimated_arrival, estimated_arrival_end, container_names, rows'),
       supabase.from('container_hub_requests').select('invoice_id, container_name, hub, hub_arrival_date').eq('status', 'confirmed').not('hub_arrival_date', 'is', null),
-      supabase.from('po_items').select('item_code, project, uploaded_at'),
+      fetchAllRows<{ item_code: string; project: string; uploaded_at: string }>((from, to) =>
+        supabase.from('po_items').select('item_code, project, uploaded_at').order('id', { ascending: true }).range(from, to)
+      ),
       supabase.from('po_uploads').select('project, rows, created_at'),
     ])
     if (invData) setInvoices(invData as InvoiceRow[])
@@ -349,7 +352,7 @@ export default function WeeklyInboundPlanPage() {
       setHubArrival(m)
     }
     setProjectMap(buildProjectMap(
-      (poItemsData ?? []) as { item_code: string; project: string; uploaded_at: string }[],
+      poItemsData,
       (poUploadsData ?? []) as { project: string; rows: { item_code: string }[] | null; created_at: string }[],
     ))
     setLoading(false)

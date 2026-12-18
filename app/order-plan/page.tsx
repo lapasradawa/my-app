@@ -7,6 +7,7 @@ import * as XLSX from 'xlsx'
 import { Workbook as ExcelJSWorkbook } from 'exceljs'
 import { supabase } from '@/lib/supabase'
 import { tryUnlock } from '@/lib/auth'
+import { fetchAllRows } from '@/lib/supabase-paginate'
 
 interface ParsedRow {
   item_code: string
@@ -284,12 +285,11 @@ export default function OrderPlanPage() {
   }
 
   async function loadProjects() {
-    const { data } = await supabase.from('po_items').select('project, supplier')
-    if (data) {
-      const rows = data as { project: string; supplier: string }[]
-      setProjects([...new Set(rows.map(r => r.project))].sort())
-      setAllDbSuppliers([...new Set(rows.map(r => r.supplier))].sort())
-    }
+    const rows = await fetchAllRows<{ project: string; supplier: string }>((from, to) =>
+      supabase.from('po_items').select('project, supplier').order('id', { ascending: true }).range(from, to)
+    )
+    setProjects([...new Set(rows.map(r => r.project))].sort())
+    setAllDbSuppliers([...new Set(rows.map(r => r.supplier))].sort())
   }
 
   async function handleFile(e: React.ChangeEvent<HTMLInputElement>) {

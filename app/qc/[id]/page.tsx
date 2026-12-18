@@ -7,6 +7,7 @@ import { supabase } from '@/lib/supabase'
 import { exportQCReportExcel, type QCItem } from '@/lib/qc-excel'
 import { exportQCReportPDF } from '@/lib/qc-pdf'
 import { isUnlocked, tryUnlock } from '@/lib/auth'
+import { fetchAllRows } from '@/lib/supabase-paginate'
 
 function PasswordGate({ onSuccess, onCancel }: { onSuccess: () => void; onCancel: () => void }) {
   const [pw, setPw] = useState('')
@@ -108,13 +109,14 @@ export default function QCDetailPage() {
       if (data) setForm({ ...data, issue_types: data.issue_types ?? [] } as Omit<QCReport, 'id'>)
       setLoading(false)
     })
-    supabase.from('po_items').select('item_code, description, fob_price, currency')
-      .order('item_code').then(({ data }) => {
-        if (data) {
-          const unique = Array.from(new Map(data.map(r => [r.item_code, r])).values())
-          setPoItems(unique)
-        }
-      })
+    fetchAllRows<{ item_code: string; description: string; fob_price: number; currency: string }>((from, to) =>
+      supabase.from('po_items').select('item_code, description, fob_price, currency')
+        .order('item_code', { ascending: true }).order('id', { ascending: true })
+        .range(from, to)
+    ).then(data => {
+      const unique = Array.from(new Map(data.map(r => [r.item_code, r])).values())
+      setPoItems(unique)
+    })
     supabase.from('invoices').select('id, invoice_no, supplier, rows').order('invoice_no').then(({ data }) => {
       if (data) {
         setInvoicesData(data as typeof invoicesData)

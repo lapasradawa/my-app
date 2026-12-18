@@ -8,6 +8,7 @@ import { isUnlocked } from '@/lib/auth'
 import NavBar from '@/components/NavBar'
 import { parsePOUploadExcel } from '@/lib/po-upload-parser'
 import { extractGroup } from '@/lib/po-group'
+import { fetchAllRows } from '@/lib/supabase-paginate'
 
 // ── Period helpers ────────────────────────────────────────────────────────────
 function mKey(d: string | null): string | null {
@@ -120,16 +121,15 @@ export default function PoInsightsPage() {
   }
 
   async function loadMeta() {
-    const [{ data: items }, { data: settings }, { data: invs }] = await Promise.all([
-      supabase.from('po_items').select('supplier, project'),
+    const [items, { data: settings }, { data: invs }] = await Promise.all([
+      fetchAllRows<{ supplier: string; project: string }>((from, to) =>
+        supabase.from('po_items').select('supplier, project').order('id', { ascending: true }).range(from, to)
+      ),
       supabase.from('cost_settings').select('key, value'),
       supabase.from('invoices').select('supplier, vendor_code').not('vendor_code', 'is', null),
     ])
-    if (items) {
-      const rows = items as { supplier: string; project: string }[]
-      setAllSuppliers([...new Set(rows.map(r => r.supplier))].sort())
-      setAllProjects([...new Set(rows.map(r => r.project))].sort())
-    }
+    setAllSuppliers([...new Set(items.map(r => r.supplier))].sort())
+    setAllProjects([...new Set(items.map(r => r.project))].sort())
     if (settings) {
       const m = Object.fromEntries((settings as { key: string; value: string }[]).map(r => [r.key, r.value]))
       if (m.cny_rate) setCnyRate(parseFloat(m.cny_rate))
